@@ -1,0 +1,48 @@
+# Flutter / Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+/build/
+/coverage/
+*.iml
+.idea/
+.vscode/
+
+# Android
+android/.gradle/
+android/local.properties
+android/key.properties
+android/app/debug/
+android/app/profile/
+android/app/release/
+*.jks
+*.keystore
+
+# iOS
+ios/Pods/
+ios/.symlinks/
+ios/Flutter/Generated.xcconfig
+ios/Flutter/flutter_export_environment.sh
+ios/Flutter/ephemeral/
+*.ipa
+*.mobileprovision
+*.p12
+*.p8
+*.cer
+
+# Fastlane
+fastlane/report.xml
+fastlane/test_output/
+fastlane/README.md
+.bundle/
+vendor/
+
+# Backend / scripts
+node_modules/
+
+# Local secrets
+.env
+.env.*

@@ -1,0 +1,278 @@
+name: Release
+
+# Triggers
+#   1. Push a tag like v1.4.2 (the tag must match the version in pubspec.yaml).
+#   2. Run manually with an existing tag to re-publish it with a NEW build number.
+#      This is the rollback path: rebuild the last good version, publish it again.
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: 'Existing tag to rebuild and publish again (rollback), e.g. v1.4.1'
+        required: true
+        type: string
+
+# One release at a time. Never cancel a release that is already uploading.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Work out version and build number
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      is_rollback: ${{ steps.meta.outputs.is_rollback }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_tag || github.ref }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - id: meta
+        env:
+          INPUT_TAG: ${{ inputs.source_tag }}
+          BUILD_NUMBER_OFFSET: ${{ vars.BUILD_NUMBER_OFFSET || '0' }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+            IS_ROLLBACK=true
+          else
+            TAG="${GITHUB_REF_NAME}"
+            IS_ROLLBACK=false
+          fi
+
+          # Fails unless TAG looks like vX.Y.Z and matches pubspec.yaml.
+          node scripts/version.js check-tag "${TAG}"
+
+          # Releases only come from commits that are on main.
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::${TAG} points at a commit that is not on main."
+            exit 1
+          fi
+
+          # Build numbers must only ever increase, including for rollbacks.
+          # The workflow run number does that without committing anything.
+          BUILD_NUMBER=$((GITHUB_RUN_NUMBER + BUILD_NUMBER_OFFSET))
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${TAG#v}"
+            echo "build_number=${BUILD_NUMBER}"
+            echo "is_rollback=${IS_ROLLBACK}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Releasing ${TAG} as build ${BUILD_NUMBER} (rollback: ${IS_ROLLBACK})"
+
+  test:
+    name: Release gate (tests must pass)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ vars.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze --no-fatal-infos
+      - run: flutter test --exclude-tags quarantine
+      - run: node --test backend/test/server.test.js
+      - run: node --test scripts/version.test.js scripts/patch_android_signing.test.js
+
+  android:
+    name: Android (sign, upload to Play internal testing)
+    needs: [prepare, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Configure required reviewers on this environment for a manual approval step.
+    environment: store-release
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+      APP_IDENTIFIER: ${{ vars.APP_IDENTIFIER }}
+      API_BASE_URL: ${{ vars.API_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ vars.FLUTTER_VERSION }}
+          cache: true
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+
+      - name: Install signing key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="${RUNNER_TEMP}/upload-keystore.jks"
+          echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
+          {
+            echo "storeFile=${KEYSTORE_PATH}"
+            echo "storePassword=${ANDROID_KEYSTORE_PASSWORD}"
+            echo "keyAlias=${ANDROID_KEY_ALIAS}"
+            echo "keyPassword=${ANDROID_KEY_PASSWORD}"
+          } > android/key.properties
+          chmod 600 "${KEYSTORE_PATH}" android/key.properties
+
+      - run: flutter pub get
+
+      - name: Build signed app bundle
+        run: |
+          flutter build appbundle --release \
+            --build-name="${VERSION}" \
+            --build-number="${BUILD_NUMBER}" \
+            --dart-define=BUILD_ENV=production \
+            --dart-define=API_BASE_URL="${API_BASE_URL}"
+
+      - name: Check the bundle is not debug-signed
+        run: |
+          AAB="build/app/outputs/bundle/release/app-release.aab"
+          if keytool -printcert -jarfile "${AAB}" | grep -qi "Android Debug"; then
+            echo "::error::The bundle is signed with the debug key. Check android/key.properties and the signing patch."
+            exit 1
+          fi
+          keytool -printcert -jarfile "${AAB}" | grep -E "Owner|SHA256" || true
+
+      - name: Upload to Play internal testing
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: bundle exec fastlane android deploy_internal
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-app-bundle-${{ needs.prepare.outputs.build_number }}
+          path: build/app/outputs/bundle/release/app-release.aab
+          retention-days: 30
+
+      - name: Remove signing material
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/upload-keystore.jks" android/key.properties
+
+  ios:
+    name: iOS (sign, upload to TestFlight)
+    needs: [prepare, test]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    environment: store-release
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+      APP_IDENTIFIER: ${{ vars.APP_IDENTIFIER }}
+      TEAM_ID: ${{ vars.TEAM_ID }}
+      API_BASE_URL: ${{ vars.API_BASE_URL }}
+      FASTLANE_SKIP_UPDATE_CHECK: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ vars.FLUTTER_VERSION }}
+          cache: true
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+
+      - run: flutter pub get
+
+      - name: Prepare iOS build settings
+        run: |
+          flutter build ios --config-only --release --no-codesign \
+            --build-name="${VERSION}" \
+            --build-number="${BUILD_NUMBER}" \
+            --dart-define=BUILD_ENV=production \
+            --dart-define=API_BASE_URL="${API_BASE_URL}"
+
+      - name: Sign, build and upload to TestFlight
+        env:
+          MATCH_GIT_URL: ${{ secrets.MATCH_GIT_URL }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: bundle exec fastlane ios beta
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa-${{ needs.prepare.outputs.build_number }}
+          path: build/ios/release_pulse.ipa
+          retention-days: 30
+
+  publish:
+    name: Record the release
+    needs: [prepare, android, ios]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      BUILD_NUMBER: ${{ needs.prepare.outputs.build_number }}
+      IS_ROLLBACK: ${{ needs.prepare.outputs.is_rollback }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Create GitHub release
+        if: env.IS_ROLLBACK == 'false'
+        run: |
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${TAG} (build ${BUILD_NUMBER})" \
+            --generate-notes
+
+      - name: Summary
+        run: |
+          {
+            echo "## Release ${TAG}"
+            echo ""
+            echo "- Build number: ${BUILD_NUMBER}"
+            echo "- Rollback re-publish: ${IS_ROLLBACK}"
+            echo "- Android: uploaded to Play internal testing"
+            echo "- iOS: uploaded to TestFlight (processing can take a few minutes)"
+          } >> "$GITHUB_STEP_SUMMARY"

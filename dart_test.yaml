@@ -1,0 +1,5 @@
+# Tests tagged with @Tags(['quarantine']) are flaky tests that are being fixed.
+# The release gate skips them (--exclude-tags quarantine); CI still runs them
+# in an informational step so they stay visible.
+tags:
+  quarantine:

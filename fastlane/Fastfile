@@ -1,0 +1,104 @@
+# Fastlane lanes for Release Pulse. Run from the repository root:
+#
+#   bundle exec fastlane android deploy_internal
+#   bundle exec fastlane ios beta
+#
+# Secrets always come from environment variables (set by the GitHub
+# "store-release" environment in CI). Nothing secret lives in this file.
+
+ROOT = File.expand_path("..", FastlaneCore::FastlaneFolder.path)
+APP_IDENTIFIER = ENV.fetch("APP_IDENTIFIER", "com.example.release_pulse")
+
+default_platform(:android)
+
+# App Store Connect API key. ASC_KEY_P8 holds the .p8 file, base64 encoded.
+def asc_api_key
+  app_store_connect_api_key(
+    key_id: ENV.fetch("ASC_KEY_ID"),
+    issuer_id: ENV.fetch("ASC_ISSUER_ID"),
+    key_content: ENV.fetch("ASC_KEY_P8"),
+    is_key_content_base64: true,
+    in_house: false
+  )
+end
+
+platform :android do
+  desc "Upload the signed release AAB to the Play internal testing track (dry_run:true only validates)"
+  lane :deploy_internal do |options|
+    aab = ENV.fetch("AAB_PATH", File.join(ROOT, "build/app/outputs/bundle/release/app-release.aab"))
+    UI.user_error!("AAB not found at #{aab}. Run flutter build appbundle first.") unless File.exist?(aab)
+
+    upload_to_play_store(
+      package_name: APP_IDENTIFIER,
+      track: "internal",
+      aab: aab,
+      json_key_data: ENV.fetch("PLAY_SERVICE_ACCOUNT_JSON"),
+      skip_upload_apk: true,
+      skip_upload_metadata: true,
+      skip_upload_changelogs: true,
+      skip_upload_images: true,
+      skip_upload_screenshots: true,
+      validate_only: options[:dry_run] == true
+    )
+  end
+end
+
+platform :ios do
+  before_all do
+    # Creates a temporary keychain on CI so signing never touches a shared one.
+    setup_ci if ENV["CI"]
+  end
+
+  desc "One-time, run locally: create or refresh signing assets in the match repository"
+  lane :bootstrap_signing do
+    match(
+      type: "appstore",
+      app_identifier: APP_IDENTIFIER,
+      api_key: asc_api_key,
+      readonly: false
+    )
+  end
+
+  desc "Fetch signing assets (read-only), then build and sign the IPA"
+  lane :build_release do
+    match(
+      type: "appstore",
+      app_identifier: APP_IDENTIFIER,
+      api_key: asc_api_key,
+      readonly: true
+    )
+
+    profile = lane_context[SharedValues::MATCH_PROVISIONING_PROFILE_MAPPING][APP_IDENTIFIER]
+    UI.user_error!("No provisioning profile found for #{APP_IDENTIFIER}") if profile.nil?
+
+    update_code_signing_settings(
+      use_automatic_signing: false,
+      path: File.join(ROOT, "ios/Runner.xcodeproj"),
+      team_id: ENV.fetch("TEAM_ID"),
+      targets: ["Runner"],
+      build_configurations: ["Release"],
+      code_sign_identity: "Apple Distribution",
+      profile_name: profile
+    )
+
+    build_app(
+      workspace: File.join(ROOT, "ios/Runner.xcworkspace"),
+      scheme: "Runner",
+      configuration: "Release",
+      export_method: "app-store",
+      output_directory: File.join(ROOT, "build/ios"),
+      output_name: "release_pulse.ipa",
+      export_options: { provisioningProfiles: { APP_IDENTIFIER => profile } }
+    )
+  end
+
+  desc "Build, sign and upload to TestFlight"
+  lane :beta do
+    build_release
+    upload_to_testflight(
+      api_key: asc_api_key,
+      ipa: File.join(ROOT, "build/ios/release_pulse.ipa"),
+      skip_waiting_for_build_processing: true
+    )
+  end
+end

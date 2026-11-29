@@ -1,0 +1,14 @@
+{
+  "name": "release-pulse-backend",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Tiny release-config service used by the Release Pulse app.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/server.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
