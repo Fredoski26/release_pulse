@@ -10,7 +10,8 @@ const String kBuildEnvironment = String.fromEnvironment(
 //defaultValue: 'http://10.0.2.2:3000'
 /// Set at build time with `--dart-define=API_BASE_URL=https://api.example.com`.
 /// An empty value disables the remote release check.
-const String kApiBaseUrl = String.fromEnvironment('API_BASE_URL'
+const String kApiBaseUrl = String.fromEnvironment('API_BASE_URL',
+    defaultValue: 'http://10.0.2.2:300'
 
 );
 
