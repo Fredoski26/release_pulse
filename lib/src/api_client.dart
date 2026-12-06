@@ -17,10 +17,11 @@ class ApiClient {
   Future<RemoteConfig?> fetchConfig() async {
     if (baseUrl.isEmpty) {
       return null;
+
     }
     try {
       final response = await _client
-          .get(Uri.parse('$baseUrl/api/min-version'))
+          .get(Uri.parse('$baseUrl/api/min-versions'))
           .timeout(const Duration(seconds: 5));
       if (response.statusCode != 200) {
         return null;
