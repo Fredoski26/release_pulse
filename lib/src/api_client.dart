@@ -21,7 +21,7 @@ class ApiClient {
     }
     try {
       final response = await _client
-          .get(Uri.parse('$baseUrl/api/min-versions'))
+          .get(Uri.parse('$baseUrl/api/min-version'))
           .timeout(const Duration(seconds: 5));
       if (response.statusCode != 200) {
         return null;
