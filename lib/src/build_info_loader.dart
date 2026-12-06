@@ -12,6 +12,7 @@ const String kBuildEnvironment = String.fromEnvironment(
 /// An empty value disables the remote release check.
 const String kApiBaseUrl = String.fromEnvironment('API_BASE_URL',
     defaultValue: 'http://10.0.2.2:3000'
+
 );
 
 Future<BuildInfo> loadBuildInfo() async {

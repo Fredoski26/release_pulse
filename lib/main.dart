@@ -16,7 +16,7 @@ class ReleasePulseApp extends StatelessWidget {
     final api = ApiClient(baseUrl: kApiBaseUrl);
     return MaterialApp(
       title: 'Release Pulse',
-      theme: ThemeData(colorSchemeSeed: Colors.indigo, useMaterial3: true),
+      theme: ThemeData(colorSchemeSeed: Colors.indigo, useMaterial3: true,),
       home: HomePage(
         loadBuildInfo: loadBuildInfo,
         loadConfig: api.fetchConfig,
